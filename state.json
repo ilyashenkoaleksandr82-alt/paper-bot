@@ -1,10 +1,14 @@
 {
-  "last_ts": 1796430600000,
+  "last_ts": 1796459400000,
   "equity": 10186.308513784408,
-  "range": null,
+  "range": {
+    "hi": 45335.02,
+    "lo": 44201.08,
+    "len": 13
+  },
   "trade": null,
-  "last_break_ts": 1796423400000,
-  "last_heartbeat": "2026-12-04",
+  "last_break_ts": 1796447700000,
+  "last_heartbeat": "2026-12-05",
   "wins": 1,
   "losses": 0
 }
