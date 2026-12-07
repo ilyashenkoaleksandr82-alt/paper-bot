@@ -1,2 +1,3 @@
 close_time_utc,open_time_utc,side,entry,exit,reason,qty,pnl_usd,r_multiple,equity_after
 2026-12-04 20:00,2026-12-04 18:00,SHORT,49784.3,48221.46,tp,0.127187,186.31,1.86,10186.31
+2026-12-07 06:00,2026-12-07 02:00,LONG,47011.0,48169.53,tp,0.174399,185.45,1.82,10371.75
