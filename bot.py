@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """
 Paper bot (virtual trades only, no exchange keys).
-Idea: sideways range on BTC 15m, breakout confirmed by high volume ("VOL"),
-enter in the breakout direction, stop = opposite side of the range or 1.5 x ATR
-(whichever is closer), take profit = 2R. One trade at a time.
+Signals replicate the Vela indicator "BTC Sideways Range & Breakout Signals" (Pine v6):
+  - range = highest high / lowest low of the previous 10 closed candles,
+    active only if its height <= 3 x ATR(14) of the previous candle;
+  - the range is fixed until a candle CLOSES beyond it (no wick extension);
+  - confirmed (VOL) breakout = that close with volume >= 2 x average volume of the previous 20 candles.
+Trade rules (from the Quant strategy request): enter in the breakout direction at the close,
+stop = opposite side of the range or 1.5 x ATR (whichever is closer), take profit = 2R,
+risk 1% of virtual equity, one trade at a time.
 Runs once per call (GitHub Actions cron), keeps state in state.json, journal in trades.csv.
-This approximates the Vela indicator; tune the CONFIG values below.
 Not financial advice.
 """
 import csv
@@ -22,7 +26,6 @@ SYMBOL = "BTCUSDT"
 TF_MIN = 15
 TF_MS = TF_MIN * 60 * 1000
 RANGE_MIN_LEN = 10      # minimum candles in a sideways range
-RANGE_MAX_LEN = 200     # drop a range that lasts longer
 RANGE_ATR_MULT = 3.0    # max range height, in ATR(14)
 ATR_LEN = 14
 VOL_LOOKBACK = 20       # average volume of previous N candles
@@ -37,6 +40,7 @@ MAX_LEVERAGE = 3.0
 HEARTBEAT_HOUR_UTC = 6  # daily "bot is alive" message
 STATE_FILE = "state.json"
 TRADES_FILE = "trades.csv"
+LOGIC_VERSION = 2       # bump when signal rules change (forces a silent range re-sync)
 TRADES_HEADER = ["close_time_utc", "open_time_utc", "side", "entry", "exit",
                  "reason", "qty", "pnl_usd", "r_multiple", "equity_after"]
 
@@ -125,7 +129,8 @@ def atr_series(c, n=ATR_LEN):
 # ---------------- state ----------------
 def default_state():
     return {"last_ts": None, "equity": START_EQUITY, "range": None, "trade": None,
-            "last_break_ts": 0, "last_heartbeat": None, "wins": 0, "losses": 0}
+            "last_break_ts": 0, "last_heartbeat": None, "wins": 0, "losses": 0,
+            "logic": None}
 
 
 def load_state():
@@ -204,47 +209,71 @@ def manage_trade(candle, state, notify):
            f"({r_mult:+.2f}R). Виртуальный счёт {state['equity']:,.0f} USD.")
 
 
-def step(c, i, atr, state, notify):
-    ts, _o, h, l, cl, v = c[i]
-    manage_trade(c[i], state, notify)
-    a = atr[i]
-    if a is None or i < max(RANGE_MIN_LEN, VOL_LOOKBACK) + 1:
-        return
-    rng = state["range"]
+def vela_range_step(c, i, atr, rng):
+    """Exact replica of the Vela indicator for closed candle i.
+    Returns (new_range, event). event is None or (direction, confirmed, range_used)."""
+    n = RANGE_MIN_LEN
+    if i < max(n, VOL_LOOKBACK) + 1 or atr[i - 1] is None:
+        return rng, None
+    _ts, _o, _h, _l, cl, v = c[i]
     if rng is None:
-        w = c[i - RANGE_MIN_LEN + 1: i + 1]
-        if w[0][0] <= state["last_break_ts"]:
-            return  # a new range must start after the last breakout
-        hi = max(x[2] for x in w)
-        lo = min(x[3] for x in w)
-        if hi - lo <= RANGE_ATR_MULT * a:
-            state["range"] = {"hi": hi, "lo": lo, "len": RANGE_MIN_LEN}
-        return
-    if cl > rng["hi"] or cl < rng["lo"]:
-        direction = 1 if cl > rng["hi"] else -1
-        avg_vol = sum(x[5] for x in c[i - VOL_LOOKBACK: i]) / VOL_LOOKBACK
-        confirmed = avg_vol > 0 and v >= VOL_MULT * avg_vol
-        state["range"] = None
-        state["last_break_ts"] = ts
-        if confirmed:
-            open_trade(c, i, direction, rng, a, state, notify)
-        else:
-            print(f"{utc(ts)} WEAK breakout (volume below {VOL_MULT}x average), ignored")
-        return
-    new_hi, new_lo = max(rng["hi"], h), min(rng["lo"], l)
-    if new_hi - new_lo > RANGE_ATR_MULT * a or rng["len"] + 1 > RANGE_MAX_LEN:
-        state["range"] = None
+        window = c[i - n:i]  # previous N candles, current one excluded
+        hi = max(x[2] for x in window)
+        lo = min(x[3] for x in window)
+        if hi - lo <= atr[i - 1] * RANGE_ATR_MULT:
+            rng = {"hi": hi, "lo": lo}
+    if rng is None:
+        return None, None
+    if cl > rng["hi"]:
+        direction = 1
+    elif cl < rng["lo"]:
+        direction = -1
     else:
-        rng.update(hi=new_hi, lo=new_lo, len=rng["len"] + 1)
+        return rng, None
+    avg_vol = sum(x[5] for x in c[i - VOL_LOOKBACK:i]) / VOL_LOOKBACK
+    confirmed = avg_vol > 0 and v >= avg_vol * VOL_MULT
+    return None, (direction, confirmed, rng)  # any breakout resets the range
+
+
+def resync_range(c, atr, state):
+    """Rebuild the range state by replaying history silently (no trades, no messages)."""
+    rng = None
+    for i, k in enumerate(c):
+        if state["last_ts"] is not None and k[0] > state["last_ts"]:
+            break
+        rng, _ = vela_range_step(c, i, atr, rng)
+    state["range"] = rng
+
+
+def step(c, i, atr, state, notify):
+    ts = c[i][0]
+    manage_trade(c[i], state, notify)
+    rng, ev = vela_range_step(c, i, atr, state["range"])
+    state["range"] = rng
+    if ev is None:
+        return
+    direction, confirmed, used = ev
+    state["last_break_ts"] = ts
+    if confirmed:
+        open_trade(c, i, direction, used, atr[i], state, notify)
+    else:
+        print(f"{utc(ts)} WEAK breakout (volume below {VOL_MULT}x average), ignored")
 
 
 def process(c, state, notify):
-    if state["last_ts"] is None:  # first run: start from now, no history trades
+    atr = atr_series(c)
+    if state["last_ts"] is None:  # first run: replay history silently, start from now
+        resync_range(c, atr, state)
         state["last_ts"] = c[-1][0]
-        notify(f"Бумажный бот запущен ({SYMBOL}, {TF_MIN}m, VOL-пробой диапазона, цель 2R). "
+        state["logic"] = LOGIC_VERSION
+        notify(f"Бумажный бот запущен ({SYMBOL}, {TF_MIN}m, VOL-пробой диапазона как в индикаторе Vela, цель 2R). "
                f"Виртуальный счёт {state['equity']:,.0f} USD. Первая свеча: {utc(c[-1][0])} UTC.")
         return
-    atr = atr_series(c)
+    if state.get("logic") != LOGIC_VERSION:  # rules changed: re-sync the range, keep open trade
+        resync_range(c, atr, state)
+        state["logic"] = LOGIC_VERSION
+        notify("Бот обновлён: правила сигналов теперь совпадают с индикатором Vela. "
+               "Открытая сделка (если есть) и счёт сохранены.")
     for i, k in enumerate(c):
         if k[0] > state["last_ts"]:
             step(c, i, atr, state, notify)
@@ -256,9 +285,11 @@ def heartbeat(state, notify):
     today = now.strftime("%Y-%m-%d")
     if now.hour >= HEARTBEAT_HOUR_UTC and state["last_heartbeat"] != today:
         tr = "есть открытая сделка" if state["trade"] else "открытых сделок нет"
+        rg = state["range"]
+        rg_txt = f" Активный диапазон: {rg['lo']:,.0f}-{rg['hi']:,.0f}." if rg else " Активного диапазона нет."
         notify(f"Бот работает. Виртуальный счёт {state['equity']:,.0f} USD, "
                f"сделок: {state['wins'] + state['losses']} "
-               f"(+{state['wins']} / -{state['losses']}), {tr}.")
+               f"(+{state['wins']} / -{state['losses']}), {tr}.{rg_txt}")
         state["last_heartbeat"] = today
 
 
