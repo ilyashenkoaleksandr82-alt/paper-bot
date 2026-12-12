@@ -1,11 +1,21 @@
 {
-  "last_ts": 1797100200000,
   "equity": 10668.042252546857,
-  "range": null,
   "trade": null,
-  "last_break_ts": 1797094800000,
-  "last_heartbeat": "2026-12-12",
   "wins": 6,
   "losses": 3,
-  "logic": 2
+  "last_ts": 1797106500000,
+  "range": {
+    "hi": 47987.64,
+    "lo": 47647.11
+  },
+  "last_break_ts": 1797094800000,
+  "last_heartbeat": "2026-12-12",
+  "logic": 2,
+  "ema": {
+    "equity": 10000.0,
+    "trade": null,
+    "wins": 0,
+    "losses": 0
+  },
+  "ema_on": true
 }
