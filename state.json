@@ -3,7 +3,8 @@
   "trade": null,
   "wins": 9,
   "losses": 5,
-  "last_ts": 1797322500000,
+  "gross_r": 0.0,
+  "last_ts": 1797323400000,
   "range": {
     "hi": 44490.45,
     "lo": 43675.0
@@ -24,5 +25,13 @@
     "wins": 4,
     "losses": 16
   },
-  "ema_on": true
+  "ema_on": true,
+  "fcr": {
+    "equity": 10000.0,
+    "trade": null,
+    "wins": 0,
+    "losses": 0,
+    "gross_r": 0.0,
+    "processed_ts": 1797324240000
+  }
 }
