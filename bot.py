@@ -17,6 +17,14 @@ Paper bot (virtual trades only, no exchange keys). Two independent virtual accou
   - enter at the close of the confirmation candle, stop = extreme of the two candles,
     take profit = 3R, or exit when an opposite-colour candle closes back across the EMA.
 
+[FCR] "First Candle Rule" (New York open), 1-minute execution:
+  - range = high/low of the first 5-minute candle after the US open (09:30-09:35 New York time);
+  - a 1-minute candle closes beyond the range, forming a fair value gap (3-candle imbalance);
+  - price pulls back into the gap (retest), then an engulfing candle confirms the move;
+  - enter at the close of the engulfing candle, stop 1 tick beyond the retest candle, take profit = 3R;
+  - one trade per weekday, position closed at 16:00 New York time if neither stop nor target was hit.
+  Costs are set separately (FCR_FEE_PCT / FCR_SLIP_PCT) and a gross R (before costs) is tracked as well.
+
 Risk 1% of the account per trade, one trade at a time per account.
 Runs once per call (GitHub Actions cron), keeps state in state.json, journal in trades.csv.
 Not financial advice.
@@ -29,6 +37,7 @@ import time
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 # ---------------- CONFIG ----------------
 SYMBOL = "BTCUSDT"
@@ -63,6 +72,20 @@ EMA_CONFIRM = True      # next candle must also open and close beyond the EMA
 EMA_RR = 3.0
 EMA_EXIT = True         # exit when an opposite-colour candle closes back across the EMA
 EMA_MAX_LEVERAGE = 1.0
+# FCR strategy (US index idea applied to BTC: costs matter a lot with 1-minute stops, see gross R)
+NY_TZ = ZoneInfo("America/New_York")
+FCR_RR = 3.0
+FCR_TICK = 0.01             # BTCUSDT tick size
+FCR_FVG_MAX_DELAY = 5       # the gap must form within N candles after the breakout candle
+FCR_CONFIRM_MAX = 15        # engulfing candle must come within N candles after the retest
+FCR_ENTRY_DEADLINE_MIN = 11 * 60 + 30   # no new entries after 11:30 New York
+FCR_SESSION_END_MIN = 16 * 60           # close the position at 16:00 New York
+FCR_FEE_PCT = 0.04          # per side (futures-like)
+FCR_SLIP_PCT = 0.01         # per side
+FCR_MIN_RISK = 0.0003       # skip setups with a stop closer than 0.03% of price
+FCR_MAX_LEVERAGE = 10.0
+COSTS = {"VOL": (FEE_PCT, SLIP_PCT), "EMA": (FEE_PCT, SLIP_PCT), "FCR": (FCR_FEE_PCT, FCR_SLIP_PCT)}
+MIN_RISK = {"VOL": 0.0005, "EMA": 0.0005, "FCR": FCR_MIN_RISK}
 
 
 # ---------------- helpers ----------------
@@ -127,6 +150,50 @@ def get_candles():
     raise RuntimeError("no data source available")
 
 
+def from_binance_1m(pages=2):
+    rows = []
+    end = None
+    for _ in range(pages):
+        url = "https://data-api.binance.vision/api/v3/klines?symbol=BTCUSDT&interval=1m&limit=1000"
+        if end:
+            url += f"&endTime={end}"
+        d = http_get(url)
+        if not d:
+            break
+        part = [(int(k[0]), float(k[1]), float(k[2]), float(k[3]), float(k[4]), float(k[5])) for k in d]
+        rows = part + rows
+        end = part[0][0] - 1
+    return rows
+
+
+def from_okx_1m(pages=4):
+    rows = []
+    after = None
+    for _ in range(pages):
+        url = "https://www.okx.com/api/v5/market/candles?instId=BTC-USDT&bar=1m&limit=300"
+        if after:
+            url += f"&after={after}"
+        d = http_get(url)["data"]
+        if not d:
+            break
+        part = sorted((int(k[0]), float(k[1]), float(k[2]), float(k[3]), float(k[4]), float(k[5])) for k in d)
+        rows = part + rows
+        after = part[0][0]
+    return rows
+
+
+def get_candles_1m():
+    now_ms = int(time.time() * 1000)
+    for name, fn in (("binance", from_binance_1m), ("okx", from_okx_1m)):
+        try:
+            rows = sorted({k[0]: k for k in fn() if k[0] + 60000 <= now_ms}.values())
+            if len(rows) >= 300:
+                return name, rows
+        except Exception as e:
+            print(f"1m data source {name} failed: {e}", file=sys.stderr)
+    raise RuntimeError("no 1m data source available")
+
+
 # ---------------- indicators ----------------
 def atr_series(c, n=ATR_LEN):
     out = [None] * len(c)
@@ -158,13 +225,14 @@ def ema_series(c, n=EMA_LEN):
 
 # ---------------- state ----------------
 def new_account():
-    return {"equity": START_EQUITY, "trade": None, "wins": 0, "losses": 0}
+    return {"equity": START_EQUITY, "trade": None, "wins": 0, "losses": 0, "gross_r": 0.0}
 
 
 def default_state():
     s = new_account()  # the root holds the [VOL] account
     s.update({"last_ts": None, "range": None, "last_break_ts": 0, "last_heartbeat": None,
-              "logic": None, "ema": new_account(), "ema_on": False})
+              "logic": None, "ema": new_account(), "ema_on": False,
+              "fcr": dict(new_account(), processed_ts=None)})
     return s
 
 
@@ -196,26 +264,60 @@ def ensure_trades_file():
         csv.writer(f).writerow(TRADES_HEADER)
 
 
-# ---------------- trading engine (shared by both strategies) ----------------
+# ---------------- trading engine (shared by all strategies) ----------------
+def plan_trade(direction, close_px, stop_raw, rr, tag):
+    """Entry (with slippage), risk per unit and target. None if the stop is unusable."""
+    entry = close_px * (1 + direction * COSTS[tag][1] / 100)
+    risk = abs(entry - stop_raw)
+    wrong_side = (direction == 1 and stop_raw >= entry) or (direction == -1 and stop_raw <= entry)
+    if wrong_side or risk <= 0 or risk / entry < MIN_RISK[tag]:
+        return None
+    return entry, risk, entry + direction * rr * risk
+
+
 def open_position(acct, tag, ts, direction, close_px, stop_raw, rr, max_lev, notify, why):
     side = "LONG" if direction == 1 else "SHORT"
     if acct["trade"] is not None:
         print(f"{utc(ts)} [{tag}] {side} signal ignored: a trade is already open")
         return
-    entry = close_px * (1 + direction * SLIP_PCT / 100)
-    risk = abs(entry - stop_raw)
-    wrong_side = (direction == 1 and stop_raw >= entry) or (direction == -1 and stop_raw <= entry)
-    if wrong_side or risk <= 0 or risk / entry < 0.0005:
+    plan = plan_trade(direction, close_px, stop_raw, rr, tag)
+    if plan is None:
         print(f"{utc(ts)} [{tag}] signal skipped: stop too tight")
         return
-    tp = entry + direction * rr * risk
+    entry, risk, tp = plan
     qty = acct["equity"] * RISK_PCT / 100 / risk
     qty = min(qty, acct["equity"] * max_lev / entry)
-    acct["trade"] = {"dir": direction, "entry_ts": ts, "entry": entry, "stop": stop_raw,
-                     "tp": tp, "qty": qty}
+    acct["trade"] = {"dir": direction, "entry_ts": ts, "entry": entry, "entry_raw": close_px,
+                     "stop": stop_raw, "tp": tp, "qty": qty}
     notify(f"Сигнал [{tag}] (бумажная сделка): {why}.\n"
            f"{side} вход ~{entry:,.0f}, стоп {stop_raw:,.0f}, цель {tp:,.0f} ({rr:g}R).\n"
            f"Свеча закрылась {utc(ts)} UTC. Это виртуальная сделка, не совет.")
+
+
+def close_position(acct, tag, ts, px_raw, reason, notify):
+    tr = acct["trade"]
+    fee, slip = COSTS[tag]
+    d = tr["dir"]
+    px = px_raw * (1 - d * slip / 100)
+    qty = tr["qty"]
+    pnl = d * (px - tr["entry"]) * qty - fee / 100 * (tr["entry"] + px) * qty
+    risk_usd = abs(tr["entry"] - tr["stop"]) * qty
+    r_mult = pnl / risk_usd if risk_usd else 0.0
+    entry_raw = tr.get("entry_raw", tr["entry"])
+    risk_raw = abs(entry_raw - tr["stop"])
+    gross_r = d * (px_raw - entry_raw) / risk_raw if risk_raw else 0.0
+    acct["equity"] += pnl
+    acct["wins" if pnl > 0 else "losses"] += 1
+    acct["gross_r"] = acct.get("gross_r", 0.0) + gross_r
+    with open(TRADES_FILE, "a", newline="", encoding="utf-8") as f:
+        csv.writer(f).writerow([utc(ts), utc(tr["entry_ts"]), "LONG" if d == 1 else "SHORT",
+                                round(tr["entry"], 2), round(px, 2), reason, round(qty, 6),
+                                round(pnl, 2), round(r_mult, 2), round(acct["equity"], 2), tag])
+    acct["trade"] = None
+    word = {"tp": "цель", "stop": "стоп", "ema": "выход по EMA", "eod": "конец сессии"}[reason]
+    extra = f", до издержек {gross_r:+.2f}R" if tag == "FCR" else ""
+    notify(f"Сделка закрыта [{tag}] ({word}): {pnl:+,.0f} USD ({r_mult:+.2f}R{extra}). "
+           f"Виртуальный счёт {tag}: {acct['equity']:,.0f} USD.")
 
 
 def manage_trade(acct, tag, candle, ema_val, notify):
@@ -236,23 +338,8 @@ def manage_trade(acct, tag, candle, ema_val, notify):
             px, reason = cl, "ema"
         elif d == 1 and cl < o and cl < ema_val:
             px, reason = cl, "ema"
-    if px is None:
-        return
-    px = px * (1 - d * SLIP_PCT / 100)
-    qty = tr["qty"]
-    pnl = d * (px - tr["entry"]) * qty - FEE_PCT / 100 * (tr["entry"] + px) * qty
-    risk_usd = abs(tr["entry"] - tr["stop"]) * qty
-    r_mult = pnl / risk_usd if risk_usd else 0.0
-    acct["equity"] += pnl
-    acct["wins" if pnl > 0 else "losses"] += 1
-    with open(TRADES_FILE, "a", newline="", encoding="utf-8") as f:
-        csv.writer(f).writerow([utc(ts), utc(tr["entry_ts"]), "LONG" if d == 1 else "SHORT",
-                                round(tr["entry"], 2), round(px, 2), reason, round(qty, 6),
-                                round(pnl, 2), round(r_mult, 2), round(acct["equity"], 2), tag])
-    acct["trade"] = None
-    word = {"tp": "цель", "stop": "стоп", "ema": "выход по EMA"}[reason]
-    notify(f"Сделка закрыта [{tag}] ({word}): {pnl:+,.0f} USD ({r_mult:+.2f}R). "
-           f"Виртуальный счёт {tag}: {acct['equity']:,.0f} USD.")
+    if px is not None:
+        close_position(acct, tag, ts, px, reason, notify)
 
 
 # ---------------- [VOL] strategy ----------------
@@ -357,6 +444,152 @@ def step_ema(c, i, ema, state, notify):
             return
 
 
+# ---------------- [FCR] strategy ----------------
+def ny_minute(ts_ms):
+    """(date, minutes since local midnight) in New York time, DST-aware."""
+    dt = datetime.fromtimestamp(ts_ms / 1000, tz=NY_TZ)
+    return dt.date(), dt.hour * 60 + dt.minute
+
+
+def fcr_days(c1):
+    days = {}
+    for k in c1:
+        day, mins = ny_minute(k[0])
+        if day.weekday() < 5:  # US session days only
+            days.setdefault(day, []).append((k, mins))
+    return days
+
+
+def fcr_sim(cm):
+    """Replay one New York day (list of (candle, minute_of_day)). Returns None or a dict with the
+    entry and, if already decided, the exit of the single trade of that day."""
+    cs = [x[0] for x in cm]
+    loc = [x[1] for x in cm]
+    rng_idx = [j for j, m in enumerate(loc) if 570 <= m < 575]  # 09:30-09:34 (the first 5-minute candle)
+    if len(rng_idx) < 5:
+        return None
+    hi = max(cs[j][2] for j in rng_idx)
+    lo = min(cs[j][3] for j in rng_idx)
+    start = next((j for j, m in enumerate(loc) if m >= 575), None)
+    if start is None:
+        return None
+    # 1) breakout: a 1-minute close beyond the range
+    b = d = None
+    for j in range(start, len(cs)):
+        if loc[j] >= FCR_ENTRY_DEADLINE_MIN:
+            return None
+        if cs[j][4] > hi:
+            b, d = j, 1
+            break
+        if cs[j][4] < lo:
+            b, d = j, -1
+            break
+    if b is None:
+        return None
+    # 2) fair value gap (3 candles) formed by the breakout move
+    m = gap_lo = gap_hi = None
+    for j in range(max(b, 2), min(b + FCR_FVG_MAX_DELAY, len(cs) - 1) + 1):
+        if d == 1 and cs[j][3] > cs[j - 2][2]:
+            m, gap_lo, gap_hi = j, cs[j - 2][2], cs[j][3]
+            break
+        if d == -1 and cs[j][2] < cs[j - 2][3]:
+            m, gap_lo, gap_hi = j, cs[j][2], cs[j - 2][3]
+            break
+    if m is None:
+        return None
+    # 3) retest: price comes back into the gap
+    r = None
+    for j in range(m + 1, len(cs)):
+        if loc[j] >= FCR_ENTRY_DEADLINE_MIN:
+            return None
+        if (d == 1 and cs[j][4] < gap_lo) or (d == -1 and cs[j][4] > gap_hi):
+            return None  # closed through the whole gap: setup is dead
+        if (d == 1 and cs[j][3] <= gap_hi) or (d == -1 and cs[j][2] >= gap_lo):
+            r = j
+            break
+    if r is None:
+        return None
+    # 4) confirmation: engulfing candle after the retest candle
+    e = None
+    for j in range(r + 1, min(r + 1 + FCR_CONFIRM_MAX, len(cs))):
+        if loc[j] >= FCR_ENTRY_DEADLINE_MIN:
+            return None
+        k, prev = cs[j], cs[j - 1]
+        if (d == 1 and k[4] < gap_lo) or (d == -1 and k[4] > gap_hi):
+            return None
+        if d == 1 and k[4] > k[1] and k[4] > prev[2]:
+            e = j
+            break
+        if d == -1 and k[4] < k[1] and k[4] < prev[3]:
+            e = j
+            break
+    if e is None:
+        return None
+    stop = cs[r][3] - FCR_TICK if d == 1 else cs[r][2] + FCR_TICK
+    entry_raw = cs[e][4]
+    plan = plan_trade(d, entry_raw, stop, FCR_RR, "FCR")
+    if plan is None:
+        return None
+    tp = plan[2]
+    res = {"dir": d, "entry_ts": cs[e][0], "entry_raw": entry_raw, "stop": stop, "tp": tp,
+           "exit_ts": None, "exit_raw": None, "reason": None}
+    # 5) outcome: stop first if both are inside one candle; flat at 16:00 New York
+    for j in range(e + 1, len(cs)):
+        if loc[j] >= FCR_SESSION_END_MIN:
+            res.update(exit_ts=cs[j - 1][0], exit_raw=cs[j - 1][4], reason="eod")
+            break
+        k = cs[j]
+        hit_stop = (k[3] <= stop) if d == 1 else (k[2] >= stop)
+        hit_tp = (k[2] >= tp) if d == 1 else (k[3] <= tp)
+        if hit_stop:
+            res.update(exit_ts=k[0], exit_raw=stop, reason="stop")
+            break
+        if hit_tp:
+            res.update(exit_ts=k[0], exit_raw=tp, reason="tp")
+            break
+    return res
+
+
+def fcr_apply(c1, state, notify):
+    acct = state["fcr"]
+    events = []
+    for _day, cm in sorted(fcr_days(c1).items()):
+        res = fcr_sim(cm)
+        if res is None:
+            continue
+        events.append((res["entry_ts"], 1, res))
+        if res["exit_ts"] is not None:
+            events.append((res["exit_ts"], 0, res))
+    events.sort(key=lambda e: (e[0], e[1]))
+    for ts, is_entry, res in events:
+        if ts <= acct["processed_ts"]:
+            continue
+        if is_entry:
+            why = (f"правило первой свечи (NY 09:30): пробой {'вверх' if res['dir'] == 1 else 'вниз'}, "
+                   f"гэп справедливой стоимости, ретест и поглощающая свеча")
+            open_position(acct, "FCR", ts, res["dir"], res["entry_raw"], res["stop"],
+                          FCR_RR, FCR_MAX_LEVERAGE, notify, why)
+        else:
+            tr = acct["trade"]
+            if tr is not None and tr["entry_ts"] == res["entry_ts"]:
+                close_position(acct, "FCR", ts, res["exit_raw"], res["reason"], notify)
+    acct["processed_ts"] = c1[-1][0]
+
+
+def process_fcr(state, notify):
+    src, c1 = get_candles_1m()
+    acct = state["fcr"]
+    if acct["processed_ts"] is None:  # first run: start from now, no history trades
+        acct["processed_ts"] = c1[-1][0]
+        notify(f"Добавлена третья стратегия [FCR]: правило первой свечи (открытие США, "
+               f"NY 09:30-09:35), 1-минутные свечи, цель {FCR_RR:g}R, отдельный счёт "
+               f"{START_EQUITY:,.0f} USD. Идея придумана для индексов США, на BTC издержки "
+               f"сильно давят на короткие стопы, поэтому бот показывает и результат до издержек.")
+        return
+    print(f"[FCR] 1m source={src}, candles={len(c1)}, last={utc(c1[-1][0])} UTC")
+    fcr_apply(c1, state, notify)
+
+
 # ---------------- main loop ----------------
 def process(c, state, notify):
     atr = atr_series(c)
@@ -389,8 +622,9 @@ def process(c, state, notify):
 
 def account_line(tag, acct):
     tr = "есть открытая сделка" if acct["trade"] else "открытых сделок нет"
+    gross = f", до издержек {acct.get('gross_r', 0.0):+.1f}R" if tag == "FCR" else ""
     return (f"[{tag}] счёт {acct['equity']:,.0f} USD, сделок: {acct['wins'] + acct['losses']} "
-            f"(+{acct['wins']} / -{acct['losses']}), {tr}.")
+            f"(+{acct['wins']} / -{acct['losses']}){gross}, {tr}.")
 
 
 def heartbeat(state, notify):
@@ -400,7 +634,8 @@ def heartbeat(state, notify):
         rg = state["range"]
         rg_txt = f"Активный диапазон: {rg['lo']:,.0f}-{rg['hi']:,.0f}." if rg else "Активного диапазона нет."
         notify("Бот работает.\n" + account_line("VOL", state) + "\n"
-               + account_line("EMA", state["ema"]) + "\n" + rg_txt)
+               + account_line("EMA", state["ema"]) + "\n"
+               + account_line("FCR", state["fcr"]) + "\n" + rg_txt)
         state["last_heartbeat"] = today
 
 
@@ -415,6 +650,10 @@ def main():
         sys.exit(1)
     print(f"source={src}, candles={len(c)}, last closed={utc(c[-1][0])} UTC")
     process(c, state, notify)
+    try:  # the experimental FCR account must never break the other two
+        process_fcr(state, notify)
+    except Exception as e:
+        print("FCR skipped:", e, file=sys.stderr)
     heartbeat(state, notify)
     save_state(state)
 
