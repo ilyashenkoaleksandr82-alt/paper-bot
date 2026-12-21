@@ -4,14 +4,25 @@
   "wins": 12,
   "losses": 14,
   "gross_r": -2.734010718399077,
-  "last_ts": 1797865200000,
-  "range": null,
+  "last_ts": 1797878700000,
+  "range": {
+    "hi": 45367.35,
+    "lo": 44673.05
+  },
   "last_break_ts": 1797863400000,
   "last_heartbeat": "2026-12-21",
   "logic": 2,
   "ema": {
     "equity": 9422.867440776226,
-    "trade": null,
+    "trade": {
+      "dir": -1,
+      "entry_ts": 1797876000000,
+      "entry": 44825.653076,
+      "entry_raw": 44834.62,
+      "stop": 45029.09,
+      "tp": 44215.34230400002,
+      "qty": 0.2102114926200886
+    },
     "wins": 18,
     "losses": 38,
     "gross_r": 20.983098648868733
@@ -23,6 +34,22 @@
     "wins": 1,
     "losses": 0,
     "gross_r": 3.0952704246442737,
-    "processed_ts": 1797866880000
+    "processed_ts": 1797879960000
+  },
+  "orb1": {
+    "equity": 10000.0,
+    "trade": null,
+    "wins": 0,
+    "losses": 0,
+    "gross_r": 0.0,
+    "processed_ts": 1797879960000
+  },
+  "orb2": {
+    "equity": 10000.0,
+    "trade": null,
+    "wins": 0,
+    "losses": 0,
+    "gross_r": 0.0,
+    "processed_ts": 1797879960000
   }
 }
