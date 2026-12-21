@@ -25,6 +25,17 @@ Paper bot (virtual trades only, no exchange keys). Two independent virtual accou
   - one trade per weekday, position closed at 16:00 New York time if neither stop nor target was hit.
   Costs are set separately (FCR_FEE_PCT / FCR_SLIP_PCT) and a gross R (before costs) is tracked as well.
 
+[ORB1] setup 1 from the "+8256$ in November" video (same 09:30 New York first 5-minute candle):
+  - the first 1-minute close beyond the range = breakout; then price retests the broken edge of the range;
+  - entry at the close of the first "strong bar" in the breakout direction after the retest
+    (body >= 1.5 x the average of the previous 10 candles and a close beyond the retest candle);
+  - stop 1 tick beyond the extreme of the retest..entry candles, take profit = 2R.
+[ORB2] setup 2 ("ace in the sleeve", one-candle rule): the same breakout but price does NOT come back to the range edge;
+  - the first candle of the opposite colour after the breakout is boxed (high/low rectangle);
+  - the rectangle is broken in the breakout direction, then retested, then a strong bar gives the entry;
+  - stop beyond the retest..entry candles, take profit = 2R; up to 3 boxed candles per day.
+  ORB2 is only taken while price has not come back to the range edge; each setup has its own account.
+
 Risk 1% of the account per trade, one trade at a time per account.
 Runs once per call (GitHub Actions cron), keeps state in state.json, journal in trades.csv.
 Not financial advice.
@@ -84,8 +95,17 @@ FCR_FEE_PCT = 0.04          # per side (futures-like)
 FCR_SLIP_PCT = 0.01         # per side
 FCR_MIN_RISK = 0.0003       # skip setups with a stop closer than 0.03% of price
 FCR_MAX_LEVERAGE = 10.0
-COSTS = {"VOL": (FEE_PCT, SLIP_PCT), "EMA": (FEE_PCT, SLIP_PCT), "FCR": (FCR_FEE_PCT, FCR_SLIP_PCT)}
-MIN_RISK = {"VOL": 0.0005, "EMA": 0.0005, "FCR": FCR_MIN_RISK}
+# ORB1 / ORB2 (the two setups from the first video; rules are my interpretation of the transcript)
+ORB_RR = 2.0
+ORB_STRONG_MULT = 1.5       # strong bar: body >= 1.5 x average body of the previous N candles
+ORB_STRONG_LOOKBACK = 10
+ORB_RETEST_MAX = 30         # candles allowed between a breakout and its retest
+ORB_ENTRY_MAX = 15          # candles allowed between a retest and the strong bar
+ORB_MAX_ATTEMPTS = 3        # ORB2: boxed candles tried per day
+COSTS = {"VOL": (FEE_PCT, SLIP_PCT), "EMA": (FEE_PCT, SLIP_PCT), "FCR": (FCR_FEE_PCT, FCR_SLIP_PCT),
+         "ORB1": (FCR_FEE_PCT, FCR_SLIP_PCT), "ORB2": (FCR_FEE_PCT, FCR_SLIP_PCT)}
+MIN_RISK = {"VOL": 0.0005, "EMA": 0.0005, "FCR": FCR_MIN_RISK, "ORB1": FCR_MIN_RISK, "ORB2": FCR_MIN_RISK}
+GROSS_TAGS = ("FCR", "ORB1", "ORB2")  # accounts that also show the result before costs
 
 
 # ---------------- helpers ----------------
@@ -232,7 +252,9 @@ def default_state():
     s = new_account()  # the root holds the [VOL] account
     s.update({"last_ts": None, "range": None, "last_break_ts": 0, "last_heartbeat": None,
               "logic": None, "ema": new_account(), "ema_on": False,
-              "fcr": dict(new_account(), processed_ts=None)})
+              "fcr": dict(new_account(), processed_ts=None),
+              "orb1": dict(new_account(), processed_ts=None),
+              "orb2": dict(new_account(), processed_ts=None)})
     return s
 
 
@@ -315,7 +337,7 @@ def close_position(acct, tag, ts, px_raw, reason, notify):
                                 round(pnl, 2), round(r_mult, 2), round(acct["equity"], 2), tag])
     acct["trade"] = None
     word = {"tp": "цель", "stop": "стоп", "ema": "выход по EMA", "eod": "конец сессии"}[reason]
-    extra = f", до издержек {gross_r:+.2f}R" if tag == "FCR" else ""
+    extra = f", до издержек {gross_r:+.2f}R" if tag in GROSS_TAGS else ""
     notify(f"Сделка закрыта [{tag}] ({word}): {pnl:+,.0f} USD ({r_mult:+.2f}R{extra}). "
            f"Виртуальный счёт {tag}: {acct['equity']:,.0f} USD.")
 
@@ -444,7 +466,7 @@ def step_ema(c, i, ema, state, notify):
             return
 
 
-# ---------------- [FCR] strategy ----------------
+# ---------------- daily New-York-open strategies: FCR, ORB1, ORB2 ----------------
 def ny_minute(ts_ms):
     """(date, minutes since local midnight) in New York time, DST-aware."""
     dt = datetime.fromtimestamp(ts_ms / 1000, tz=NY_TZ)
@@ -460,12 +482,9 @@ def fcr_days(c1):
     return days
 
 
-def fcr_sim(cm):
-    """Replay one New York day (list of (candle, minute_of_day)). Returns None or a dict with the
-    entry and, if already decided, the exit of the single trade of that day."""
-    cs = [x[0] for x in cm]
-    loc = [x[1] for x in cm]
-    rng_idx = [j for j, m in enumerate(loc) if 570 <= m < 575]  # 09:30-09:34 (the first 5-minute candle)
+def day_range(loc, cs):
+    """High/low of the first 5-minute candle (09:30-09:35 New York) and the index of the next candle."""
+    rng_idx = [j for j, m in enumerate(loc) if 570 <= m < 575]
     if len(rng_idx) < 5:
         return None
     hi = max(cs[j][2] for j in rng_idx)
@@ -473,67 +492,31 @@ def fcr_sim(cm):
     start = next((j for j, m in enumerate(loc) if m >= 575), None)
     if start is None:
         return None
-    # 1) breakout: a 1-minute close beyond the range
-    b = d = None
+    return hi, lo, start
+
+
+def first_breakout(cs, loc, start, hi, lo):
+    """First 1-minute close beyond the range: (index, direction) or None."""
     for j in range(start, len(cs)):
         if loc[j] >= FCR_ENTRY_DEADLINE_MIN:
             return None
         if cs[j][4] > hi:
-            b, d = j, 1
-            break
+            return j, 1
         if cs[j][4] < lo:
-            b, d = j, -1
-            break
-    if b is None:
-        return None
-    # 2) fair value gap (3 candles) formed by the breakout move
-    m = gap_lo = gap_hi = None
-    for j in range(max(b, 2), min(b + FCR_FVG_MAX_DELAY, len(cs) - 1) + 1):
-        if d == 1 and cs[j][3] > cs[j - 2][2]:
-            m, gap_lo, gap_hi = j, cs[j - 2][2], cs[j][3]
-            break
-        if d == -1 and cs[j][2] < cs[j - 2][3]:
-            m, gap_lo, gap_hi = j, cs[j][2], cs[j - 2][3]
-            break
-    if m is None:
-        return None
-    # 3) retest: price comes back into the gap
-    r = None
-    for j in range(m + 1, len(cs)):
-        if loc[j] >= FCR_ENTRY_DEADLINE_MIN:
-            return None
-        if (d == 1 and cs[j][4] < gap_lo) or (d == -1 and cs[j][4] > gap_hi):
-            return None  # closed through the whole gap: setup is dead
-        if (d == 1 and cs[j][3] <= gap_hi) or (d == -1 and cs[j][2] >= gap_lo):
-            r = j
-            break
-    if r is None:
-        return None
-    # 4) confirmation: engulfing candle after the retest candle
-    e = None
-    for j in range(r + 1, min(r + 1 + FCR_CONFIRM_MAX, len(cs))):
-        if loc[j] >= FCR_ENTRY_DEADLINE_MIN:
-            return None
-        k, prev = cs[j], cs[j - 1]
-        if (d == 1 and k[4] < gap_lo) or (d == -1 and k[4] > gap_hi):
-            return None
-        if d == 1 and k[4] > k[1] and k[4] > prev[2]:
-            e = j
-            break
-        if d == -1 and k[4] < k[1] and k[4] < prev[3]:
-            e = j
-            break
-    if e is None:
-        return None
-    stop = cs[r][3] - FCR_TICK if d == 1 else cs[r][2] + FCR_TICK
+            return j, -1
+    return None
+
+
+def finish_day_trade(cs, loc, e, d, stop, tag, rr):
+    """Entry at the close of candle e; walk forward to the outcome (stop first if both in one candle;
+    flat at 16:00 New York)."""
     entry_raw = cs[e][4]
-    plan = plan_trade(d, entry_raw, stop, FCR_RR, "FCR")
+    plan = plan_trade(d, entry_raw, stop, rr, tag)
     if plan is None:
         return None
     tp = plan[2]
     res = {"dir": d, "entry_ts": cs[e][0], "entry_raw": entry_raw, "stop": stop, "tp": tp,
            "exit_ts": None, "exit_raw": None, "reason": None}
-    # 5) outcome: stop first if both are inside one candle; flat at 16:00 New York
     for j in range(e + 1, len(cs)):
         if loc[j] >= FCR_SESSION_END_MIN:
             res.update(exit_ts=cs[j - 1][0], exit_raw=cs[j - 1][4], reason="eod")
@@ -550,11 +533,199 @@ def fcr_sim(cm):
     return res
 
 
-def fcr_apply(c1, state, notify):
-    acct = state["fcr"]
+# ----- [FCR] first candle rule: breakout -> fair value gap -> retest -> engulfing -----
+def fcr_sim(cm):
+    cs = [x[0] for x in cm]
+    loc = [x[1] for x in cm]
+    base = day_range(loc, cs)
+    if base is None:
+        return None
+    hi, lo, start = base
+    bk = first_breakout(cs, loc, start, hi, lo)
+    if bk is None:
+        return None
+    b, d = bk
+    # fair value gap (3 candles) formed by the breakout move
+    m = gap_lo = gap_hi = None
+    for j in range(max(b, 2), min(b + FCR_FVG_MAX_DELAY, len(cs) - 1) + 1):
+        if d == 1 and cs[j][3] > cs[j - 2][2]:
+            m, gap_lo, gap_hi = j, cs[j - 2][2], cs[j][3]
+            break
+        if d == -1 and cs[j][2] < cs[j - 2][3]:
+            m, gap_lo, gap_hi = j, cs[j][2], cs[j - 2][3]
+            break
+    if m is None:
+        return None
+    # retest: price comes back into the gap
+    r = None
+    for j in range(m + 1, len(cs)):
+        if loc[j] >= FCR_ENTRY_DEADLINE_MIN:
+            return None
+        if (d == 1 and cs[j][4] < gap_lo) or (d == -1 and cs[j][4] > gap_hi):
+            return None  # closed through the whole gap: setup is dead
+        if (d == 1 and cs[j][3] <= gap_hi) or (d == -1 and cs[j][2] >= gap_lo):
+            r = j
+            break
+    if r is None:
+        return None
+    # confirmation: engulfing candle after the retest candle
+    e = None
+    for j in range(r + 1, min(r + 1 + FCR_CONFIRM_MAX, len(cs))):
+        if loc[j] >= FCR_ENTRY_DEADLINE_MIN:
+            return None
+        k, prev = cs[j], cs[j - 1]
+        if (d == 1 and k[4] < gap_lo) or (d == -1 and k[4] > gap_hi):
+            return None
+        if d == 1 and k[4] > k[1] and k[4] > prev[2]:
+            e = j
+            break
+        if d == -1 and k[4] < k[1] and k[4] < prev[3]:
+            e = j
+            break
+    if e is None:
+        return None
+    stop = cs[r][3] - FCR_TICK if d == 1 else cs[r][2] + FCR_TICK
+    return finish_day_trade(cs, loc, e, d, stop, "FCR", FCR_RR)
+
+
+# ----- [ORB1] / [ORB2]: the two setups from the first video -----
+def is_strong(cs, j, d):
+    """Strong bar in direction d: coloured candle with a big body compared to the previous ones."""
+    if j < ORB_STRONG_LOOKBACK:
+        return False
+    o, cl = cs[j][1], cs[j][4]
+    if (d == 1 and cl <= o) or (d == -1 and cl >= o):
+        return False
+    avg = sum(abs(x[4] - x[1]) for x in cs[j - ORB_STRONG_LOOKBACK:j]) / ORB_STRONG_LOOKBACK
+    return abs(cl - o) >= avg * ORB_STRONG_MULT
+
+
+def retest_then_strong(cs, loc, after, d, edge, dead_lo, dead_hi, tag):
+    """After index `after`: wait for price to touch `edge` (retest), then for a strong bar that closes beyond
+    the retest candle. The setup dies if a candle closes beyond dead_lo / dead_hi (the far side).
+    Returns a trade dict, None (setup failed) or "pending" (the data ends before the waiting window is over)."""
+    r = None
+    for j in range(after + 1, min(after + 1 + ORB_RETEST_MAX, len(cs))):
+        if loc[j] >= FCR_ENTRY_DEADLINE_MIN:
+            return None
+        if (d == 1 and cs[j][4] < dead_lo) or (d == -1 and cs[j][4] > dead_hi):
+            return None
+        if (d == 1 and cs[j][3] <= edge) or (d == -1 and cs[j][2] >= edge):
+            r = j
+            break
+    if r is None:
+        return "pending" if after + 1 + ORB_RETEST_MAX > len(cs) else None
+    for j in range(r + 1, min(r + 1 + ORB_ENTRY_MAX, len(cs))):
+        if loc[j] >= FCR_ENTRY_DEADLINE_MIN:
+            return None
+        if (d == 1 and cs[j][4] < dead_lo) or (d == -1 and cs[j][4] > dead_hi):
+            return None
+        beyond = cs[j][4] > cs[r][2] if d == 1 else cs[j][4] < cs[r][3]
+        if is_strong(cs, j, d) and beyond:
+            if d == 1:
+                stop = min(cs[x][3] for x in range(r, j + 1)) - FCR_TICK
+            else:
+                stop = max(cs[x][2] for x in range(r, j + 1)) + FCR_TICK
+            return finish_day_trade(cs, loc, j, d, stop, tag, ORB_RR)
+    return "pending" if r + 1 + ORB_ENTRY_MAX > len(cs) else None
+
+
+def orb1_sim(cm):
+    """Setup 1: breakout of the first-candle range, retest of the broken edge, strong bar."""
+    cs = [x[0] for x in cm]
+    loc = [x[1] for x in cm]
+    base = day_range(loc, cs)
+    if base is None:
+        return None
+    hi, lo, start = base
+    bk = first_breakout(cs, loc, start, hi, lo)
+    if bk is None:
+        return None
+    b, d = bk
+    edge = hi if d == 1 else lo
+    res = retest_then_strong(cs, loc, b, d, edge, lo, hi, "ORB1")
+    return res if isinstance(res, dict) else None
+
+
+def orb2_sim(cm):
+    """Setup 2: the breakout is NOT retested; the first opposite-coloured candle is boxed, its box is
+    broken, retested, and a strong bar gives the entry."""
+    cs = [x[0] for x in cm]
+    loc = [x[1] for x in cm]
+    base = day_range(loc, cs)
+    if base is None:
+        return None
+    hi, lo, start = base
+    bk = first_breakout(cs, loc, start, hi, lo)
+    if bk is None:
+        return None
+    b, d = bk
+    edge = hi if d == 1 else lo
+    attempts = 0
+    j = b + 1
+    while j < len(cs) and attempts < ORB_MAX_ATTEMPTS:
+        if loc[j] >= FCR_ENTRY_DEADLINE_MIN:
+            return None
+        k = cs[j]
+        if (d == 1 and k[3] <= edge) or (d == -1 and k[2] >= edge):
+            return None  # price came back to the range edge: that day belongs to setup 1
+        opposite = (d == 1 and k[4] < k[1]) or (d == -1 and k[4] > k[1])
+        if not opposite:
+            j += 1
+            continue
+        attempts += 1
+        mlo, mhi = k[3], k[2]  # the "rectangle"
+        # the box must be broken in the breakout direction (a close beyond its far side kills the attempt)
+        q = None
+        nxt = j + 1
+        for t in range(j + 1, len(cs)):
+            if loc[t] >= FCR_ENTRY_DEADLINE_MIN:
+                return None
+            if (d == -1 and cs[t][4] < mlo) or (d == 1 and cs[t][4] > mhi):
+                q = t
+                break
+            if (d == -1 and cs[t][4] > mhi) or (d == 1 and cs[t][4] < mlo):
+                nxt = t + 1
+                break
+        else:
+            return None
+        if q is not None:
+            box_edge = mlo if d == -1 else mhi
+            res = retest_then_strong(cs, loc, q, d, box_edge, mlo, mhi, "ORB2")
+            if isinstance(res, dict):
+                return res
+            if res == "pending":
+                return None  # wait for more data before judging this attempt
+            nxt = q + 1  # failed attempt: look for the next boxed candle after the break
+        j = nxt
+    return None
+
+
+def why_fcr(res):
+    return (f"правило первой свечи (NY 09:30): пробой {'вверх' if res['dir'] == 1 else 'вниз'}, "
+            f"гэп справедливой стоимости, ретест и поглощающая свеча")
+
+
+def why_orb1(res):
+    return (f"сетап 1 (первая 5-минутная свеча NY): пробой {'вверх' if res['dir'] == 1 else 'вниз'}, "
+            f"ретест границы и сильная свеча")
+
+
+def why_orb2(res):
+    return (f"сетап 2 «туз в рукаве»: пробой {'вверх' if res['dir'] == 1 else 'вниз'} без ретеста, "
+            f"свеча противоположного цвета в прямоугольнике, её пробой, ретест и сильная свеча")
+
+
+DAILY = (("fcr", "FCR", fcr_sim, FCR_RR, why_fcr),
+         ("orb1", "ORB1", orb1_sim, ORB_RR, why_orb1),
+         ("orb2", "ORB2", orb2_sim, ORB_RR, why_orb2))
+
+
+def daily_apply(c1, state, notify, key, tag, sim, rr, why):
+    acct = state[key]
     events = []
     for _day, cm in sorted(fcr_days(c1).items()):
-        res = fcr_sim(cm)
+        res = sim(cm)
         if res is None:
             continue
         events.append((res["entry_ts"], 1, res))
@@ -565,29 +736,48 @@ def fcr_apply(c1, state, notify):
         if ts <= acct["processed_ts"]:
             continue
         if is_entry:
-            why = (f"правило первой свечи (NY 09:30): пробой {'вверх' if res['dir'] == 1 else 'вниз'}, "
-                   f"гэп справедливой стоимости, ретест и поглощающая свеча")
-            open_position(acct, "FCR", ts, res["dir"], res["entry_raw"], res["stop"],
-                          FCR_RR, FCR_MAX_LEVERAGE, notify, why)
+            open_position(acct, tag, ts, res["dir"], res["entry_raw"], res["stop"],
+                          rr, FCR_MAX_LEVERAGE, notify, why(res))
         else:
             tr = acct["trade"]
             if tr is not None and tr["entry_ts"] == res["entry_ts"]:
-                close_position(acct, "FCR", ts, res["exit_raw"], res["reason"], notify)
+                close_position(acct, tag, ts, res["exit_raw"], res["reason"], notify)
     acct["processed_ts"] = c1[-1][0]
+
+
+def fcr_apply(c1, state, notify):
+    daily_apply(c1, state, notify, "fcr", "FCR", fcr_sim, FCR_RR, why_fcr)
+
+
+INTRO = {
+    "fcr": lambda: (f"Добавлена стратегия [FCR]: правило первой свечи (открытие США, NY 09:30-09:35), "
+                    f"1-минутные свечи, цель {FCR_RR:g}R, отдельный счёт {START_EQUITY:,.0f} USD. Идея придумана "
+                    f"для индексов США, на BTC издержки сильно давят на короткие стопы, поэтому бот показывает "
+                    f"и результат до издержек."),
+    "orb1": lambda: (f"Добавлены два сетапа из видео про +8256$: [ORB1] пробой первой 5-минутной свечи, ретест и "
+                     f"сильная свеча; [ORB2] «туз в рукаве» (пробой без ретеста, свеча противоположного цвета в "
+                     f"прямоугольнике). Цель {ORB_RR:g}R, у каждого свой счёт {START_EQUITY:,.0f} USD. "
+                     f"Правила собраны по расшифровке, часть деталей (что такое сильная свеча) я определил сам."),
+}
 
 
 def process_fcr(state, notify):
     src, c1 = get_candles_1m()
-    acct = state["fcr"]
-    if acct["processed_ts"] is None:  # first run: start from now, no history trades
-        acct["processed_ts"] = c1[-1][0]
-        notify(f"Добавлена третья стратегия [FCR]: правило первой свечи (открытие США, "
-               f"NY 09:30-09:35), 1-минутные свечи, цель {FCR_RR:g}R, отдельный счёт "
-               f"{START_EQUITY:,.0f} USD. Идея придумана для индексов США, на BTC издержки "
-               f"сильно давят на короткие стопы, поэтому бот показывает и результат до издержек.")
-        return
-    print(f"[FCR] 1m source={src}, candles={len(c1)}, last={utc(c1[-1][0])} UTC")
-    fcr_apply(c1, state, notify)
+    print(f"[daily] 1m source={src}, candles={len(c1)}, last={utc(c1[-1][0])} UTC")
+    told_orb = False
+    for key, tag, sim, rr, why in DAILY:
+        acct = state[key]
+        try:
+            if acct["processed_ts"] is None:  # first run: start from now, no history trades
+                acct["processed_ts"] = c1[-1][0]
+                if key in INTRO:
+                    notify(INTRO[key]())
+                elif not told_orb:
+                    told_orb = True
+                continue
+            daily_apply(c1, state, notify, key, tag, sim, rr, why)
+        except Exception as e:  # one broken experiment must not stop the others
+            print(f"[{tag}] skipped: {e}", file=sys.stderr)
 
 
 # ---------------- main loop ----------------
@@ -622,7 +812,7 @@ def process(c, state, notify):
 
 def account_line(tag, acct):
     tr = "есть открытая сделка" if acct["trade"] else "открытых сделок нет"
-    gross = f", до издержек {acct.get('gross_r', 0.0):+.1f}R" if tag == "FCR" else ""
+    gross = f", до издержек {acct.get('gross_r', 0.0):+.1f}R" if tag in GROSS_TAGS else ""
     return (f"[{tag}] счёт {acct['equity']:,.0f} USD, сделок: {acct['wins'] + acct['losses']} "
             f"(+{acct['wins']} / -{acct['losses']}){gross}, {tr}.")
 
@@ -635,7 +825,9 @@ def heartbeat(state, notify):
         rg_txt = f"Активный диапазон: {rg['lo']:,.0f}-{rg['hi']:,.0f}." if rg else "Активного диапазона нет."
         notify("Бот работает.\n" + account_line("VOL", state) + "\n"
                + account_line("EMA", state["ema"]) + "\n"
-               + account_line("FCR", state["fcr"]) + "\n" + rg_txt)
+               + account_line("FCR", state["fcr"]) + "\n"
+               + account_line("ORB1", state["orb1"]) + "\n"
+               + account_line("ORB2", state["orb2"]) + "\n" + rg_txt)
         state["last_heartbeat"] = today
 
 
