@@ -1,45 +1,53 @@
 {
   "equity": 10206.998743196593,
-  "trade": null,
+  "trade": {
+    "dir": -1,
+    "entry_ts": 1797959700000,
+    "entry": 44999.178364,
+    "entry_raw": 45008.18,
+    "stop": 45311.44484823189,
+    "tp": 44374.645395536216,
+    "qty": 0.3268682122035481
+  },
   "wins": 13,
   "losses": 15,
   "gross_r": -1.627790914307953,
-  "last_ts": 1797935400000,
+  "last_ts": 1797960600000,
   "range": null,
-  "last_break_ts": 1797927300000,
+  "last_break_ts": 1797959700000,
   "last_heartbeat": "2026-12-22",
   "logic": 2,
   "ema": {
-    "equity": 9225.935590021136,
+    "equity": 9030.930462619199,
     "trade": {
-      "dir": 1,
-      "entry_ts": 1797929100000,
-      "entry": 45542.996778,
-      "entry_raw": 45533.89,
-      "stop": 45239.44,
-      "tp": 46453.667111999996,
-      "qty": 0.2025763836972146
+      "dir": -1,
+      "entry_ts": 1797960600000,
+      "entry": 45071.353926,
+      "entry_raw": 45080.37,
+      "stop": 45203.25,
+      "tp": 44675.665704000014,
+      "qty": 0.20036962895426993
     },
     "wins": 18,
-    "losses": 41,
-    "gross_r": 18.646902834604326
+    "losses": 44,
+    "gross_r": 15.776262658003873
   },
   "ema_on": true,
   "fcr": {
-    "equity": 10278.911676693973,
+    "equity": 10110.222973190957,
     "trade": null,
     "wins": 1,
-    "losses": 0,
-    "gross_r": 3.0952704246442737,
-    "processed_ts": 1797936540000
+    "losses": 1,
+    "gross_r": 2.0952704246442737,
+    "processed_ts": 1797961920000
   },
   "orb1": {
-    "equity": 10000.0,
+    "equity": 9868.44868971582,
     "trade": null,
     "wins": 0,
-    "losses": 0,
-    "gross_r": 0.0,
-    "processed_ts": 1797936540000
+    "losses": 1,
+    "gross_r": -1.0,
+    "processed_ts": 1797961920000
   },
   "orb2": {
     "equity": 10000.0,
@@ -47,6 +55,6 @@
     "wins": 0,
     "losses": 0,
     "gross_r": 0.0,
-    "processed_ts": 1797936540000
+    "processed_ts": 1797961920000
   }
 }
