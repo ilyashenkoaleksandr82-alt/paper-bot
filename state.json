@@ -4,7 +4,7 @@
   "wins": 17,
   "losses": 27,
   "gross_r": -5.157811699047189,
-  "last_ts": 1798669800000,
+  "last_ts": 1798686900000,
   "range": null,
   "last_break_ts": 1798666200000,
   "last_heartbeat": "2026-12-30",
@@ -31,7 +31,7 @@
     "wins": 2,
     "losses": 3,
     "gross_r": 3.4182672214408143,
-    "processed_ts": 1798671180000
+    "processed_ts": 1798687740000
   },
   "orb1": {
     "equity": 10083.530918954106,
@@ -39,7 +39,7 @@
     "wins": 2,
     "losses": 2,
     "gross_r": 2.2306124640261475,
-    "processed_ts": 1798671180000
+    "processed_ts": 1798687740000
   },
   "orb2": {
     "equity": 10000.0,
@@ -47,6 +47,6 @@
     "wins": 0,
     "losses": 0,
     "gross_r": 0.0,
-    "processed_ts": 1798671180000
+    "processed_ts": 1798687740000
   }
 }
